@@ -14,6 +14,11 @@ name: security
 # Suppressions live in the repo and need a reason and a review date:
 #   osv-scanner.toml (ignoredVulns with ignoreUntil), .trivyignore, .gitleaksignore,
 #   `# zizmor: ignore[rule]`, `# nosemgrep: <rule>`, `# nosec <test>`.
+#
+# Bot PRs (Dependabot, Renovate) fail osv-scanner and semgrep only on findings the PR adds compared
+# with its base commit. Findings already on the base branch show as a warning; they stay on the
+# security page and in the nightly sweep. Without this, one new advisory blocks every bot PR in the
+# repo, including bumps that have nothing to do with it (decision Hari, 2026-11-30).
 on:
   pull_request:
   merge_group:
@@ -78,12 +83,15 @@ jobs:
       - name: osv-scanner (lockfiles)
         id: osv
         if: always()
+        env:
+          BOT_PR: ${{ github.event_name == 'pull_request' && (github.event.pull_request.user.login == 'dependabot[bot]' || github.event.pull_request.user.login == 'renovate[bot]') }}
+          BASE: ${{ github.event.pull_request.base.sha }}
         run: |
           # Runs under bash -e; turn -e off so the exit code reaches the checks below.
           set +e -uo pipefail
-          args=(scan source -r --format table)
-          [ -f osv-scanner.toml ] && args+=(--config osv-scanner.toml)
-          osv-scanner "${args[@]}" . 2>&1 | tee "$RUNNER_TEMP/osv.txt"
+          args=(scan source -r)
+          [ -f osv-scanner.toml ] && args+=(--config "$PWD/osv-scanner.toml")
+          osv-scanner "${args[@]}" --format table . 2>&1 | tee "$RUNNER_TEMP/osv.txt"
           code=${PIPESTATUS[0]}
           # 128: no lockfile or manifest in the repo, nothing to scan.
           if [ "$code" = 128 ]; then echo "No package sources found."; exit 0; fi
@@ -95,6 +103,32 @@ jobs:
           if [ -n "$empty" ]; then
             echo "::error::osv-scanner read a lockfile but found 0 packages in it: $(echo "$empty" | paste -sd, -). Check the lockfile format and the scanner version."
             exit 1
+          fi
+          # Bot PR with findings: fail only on findings the base commit does not have.
+          # Any error on the way (no base, base checkout or scan fails) keeps the original exit code.
+          if [ "$code" = 1 ] && [ "$BOT_PR" = true ] && [ -n "$BASE" ] \
+            && git worktree add --quiet --detach "$RUNNER_TEMP/osv-base" "$BASE"; then
+            # shellcheck disable=SC2016 # jq expression, $p is a jq variable
+            keys='[.results[]?.packages[]? | .package as $p | .vulnerabilities[]? | "\($p.ecosystem) \($p.name) \(.id)"] | unique | .[]'
+            osv-scanner "${args[@]}" --format json . 2>/dev/null > "$RUNNER_TEMP/osv-head.json"
+            head_code=$?
+            (cd "$RUNNER_TEMP/osv-base" && osv-scanner "${args[@]}" --format json . 2>/dev/null) > "$RUNNER_TEMP/osv-base.json"
+            base_code=$?
+            if [ "$head_code" = 1 ] && { [ "$base_code" = 0 ] || [ "$base_code" = 1 ] || [ "$base_code" = 128 ]; }; then
+              [ "$base_code" = 128 ] && echo '{}' > "$RUNNER_TEMP/osv-base.json"
+              jq -r "$keys" "$RUNNER_TEMP/osv-head.json" | sort > "$RUNNER_TEMP/osv-head.keys"
+              jq -r "$keys" "$RUNNER_TEMP/osv-base.json" | sort > "$RUNNER_TEMP/osv-base.keys"
+              new=$(comm -23 "$RUNNER_TEMP/osv-head.keys" "$RUNNER_TEMP/osv-base.keys")
+              old=$(comm -12 "$RUNNER_TEMP/osv-head.keys" "$RUNNER_TEMP/osv-base.keys" | wc -l)
+              if [ -z "$new" ]; then
+                echo "::warning::osv-scanner: ${old} finding(s) already on the base branch, none added by this bot PR. Fix them with /kb-security-fix."
+                exit 0
+              fi
+              echo "::error::osv-scanner: this bot PR adds findings that are not on the base branch:"
+              while IFS= read -r line; do echo "  $line"; done <<< "$new"
+              exit 1
+            fi
+            echo "::warning::osv-scanner: comparing with the base commit failed (head $head_code, base $base_code); using the full scan."
           fi
           exit "$code"
 
@@ -113,7 +147,17 @@ jobs:
       - name: semgrep (code, ERROR severity)
         id: semgrep
         if: always()
-        run: docker run --rm -v "$PWD:/src" -w /src "$SEMGREP_IMAGE" semgrep scan --config p/default --severity ERROR --error --metrics off --quiet --exclude node_modules --exclude dist --exclude .next
+        env:
+          BOT_PR: ${{ github.event_name == 'pull_request' && (github.event.pull_request.user.login == 'dependabot[bot]' || github.event.pull_request.user.login == 'renovate[bot]') }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Bot PR: report only findings this PR adds (semgrep diff-aware scan against the base commit).
+          baseline=()
+          if [ "$BOT_PR" = true ] && [ -n "$BASE" ]; then baseline=(--baseline-commit "$BASE"); fi
+          docker run --rm -v "$PWD:/src" -w /src \
+            -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/src \
+            "$SEMGREP_IMAGE" semgrep scan --config p/default --severity ERROR --error --metrics off --quiet \
+            --exclude node_modules --exclude dist --exclude .next "${baseline[@]}"
 
       - name: bandit (Python, high severity)
         id: bandit
