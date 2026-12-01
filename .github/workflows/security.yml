@@ -108,6 +108,7 @@ jobs:
           # Any error on the way (no base, base checkout or scan fails) keeps the original exit code.
           if [ "$code" = 1 ] && [ "$BOT_PR" = true ] && [ -n "$BASE" ] \
             && git worktree add --quiet --detach "$RUNNER_TEMP/osv-base" "$BASE"; then
+            # shellcheck disable=SC2016 # jq expression, $p is a jq variable
             keys='[.results[]?.packages[]? | .package as $p | .vulnerabilities[]? | "\($p.ecosystem) \($p.name) \(.id)"] | unique | .[]'
             osv-scanner "${args[@]}" --format json . 2>/dev/null > "$RUNNER_TEMP/osv-head.json"
             head_code=$?
@@ -124,7 +125,7 @@ jobs:
                 exit 0
               fi
               echo "::error::osv-scanner: this bot PR adds findings that are not on the base branch:"
-              echo "$new" | sed 's/^/  /'
+              while IFS= read -r line; do echo "  $line"; done <<< "$new"
               exit 1
             fi
             echo "::warning::osv-scanner: comparing with the base commit failed (head $head_code, base $base_code); using the full scan."
