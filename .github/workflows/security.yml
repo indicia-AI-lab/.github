@@ -98,7 +98,7 @@ jobs:
           # A real lockfile that yielded no packages is not a clean scan. A
           # .NET manifest without PackageReference/PackageVersion is allowed
           # to be empty: it may contain only project references or properties.
-          python3 - "$RUNNER_TEMP/osv.txt" <<'PY_OSV_EMPTY'
+          if ! python3 - "$RUNNER_TEMP/osv.txt" <<'PY_OSV_EMPTY'
           import pathlib
           import re
           import sys
@@ -129,7 +129,9 @@ jobs:
               print("::error::osv-scanner found 0 packages in package sources: " + ", ".join(invalid))
               sys.exit(1)
           PY_OSV_EMPTY
-          [ "$?" = 0 ] || exit 1
+          then
+            exit 1
+          fi
           # Bot PR with findings: fail only on findings the base commit does not have.
           # Any error on the way (no base, base checkout or scan fails) keeps the original exit code.
           if [ "$code" = 1 ] && [ "$BOT_PR" = true ] && [ -n "$BASE" ] \
