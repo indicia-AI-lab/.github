@@ -95,13 +95,41 @@ jobs:
           code=${PIPESTATUS[0]}
           # 128: no lockfile or manifest in the repo, nothing to scan.
           if [ "$code" = 128 ]; then echo "No package sources found."; exit 0; fi
-          # A scanner that read nothing is not a clean scan. Directories are
-          # osv's vendored-code extractor (e.g. vendor/), which reports 0
-          # packages for source it cannot match; only files count here.
-          empty=$(sed -n 's/^Scanned \(.*\) file and found 0 packages$/\1/p' "$RUNNER_TEMP/osv.txt" \
-            | while IFS= read -r f; do [ -d "$f" ] || printf '%s\n' "$f"; done)
-          if [ -n "$empty" ]; then
-            echo "::error::osv-scanner read a lockfile but found 0 packages in it: $(echo "$empty" | paste -sd, -). Check the lockfile format and the scanner version."
+          # A real lockfile that yielded no packages is not a clean scan. A
+          # .NET manifest without PackageReference/PackageVersion is allowed
+          # to be empty: it may contain only project references or properties.
+          if ! python3 - "$RUNNER_TEMP/osv.txt" <<'PY_OSV_EMPTY'
+          import pathlib
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
+
+          invalid = []
+          for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
+              match = re.fullmatch(r"Scanned (.*) file and found 0 packages", line)
+              if not match:
+                  continue
+              source = pathlib.Path(match.group(1))
+              if source.is_dir():
+                  continue  # OSV's vendored-code extractor, not a lockfile.
+              if source.suffix.lower() in {".csproj", ".props"}:
+                  try:
+                      root = ET.parse(source).getroot()
+                      packages = any(
+                          element.tag.rsplit("}", 1)[-1] in {"PackageReference", "PackageVersion"}
+                          for element in root.iter()
+                      )
+                      if root.tag.rsplit("}", 1)[-1] == "Project" and not packages:
+                          print(f"Manifest has no NuGet package declarations: {source}")
+                          continue
+                  except (OSError, ET.ParseError):
+                      pass  # Missing or malformed sources must still fail closed.
+              invalid.append(str(source))
+          if invalid:
+              print("::error::osv-scanner found 0 packages in package sources: " + ", ".join(invalid))
+              sys.exit(1)
+          PY_OSV_EMPTY
+          then
             exit 1
           fi
           # Bot PR with findings: fail only on findings the base commit does not have.
